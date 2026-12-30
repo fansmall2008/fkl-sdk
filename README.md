@@ -1,4 +1,4 @@
-# fklsdk
+# fkl-sdk
 
 Frontend-Killer Agent SDK — the official client library and protocol contract for the Frontend-Killer Agent API.
 
