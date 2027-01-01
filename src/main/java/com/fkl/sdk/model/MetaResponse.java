@@ -11,4 +11,9 @@ public record MetaResponse(
         String libraryRevision,
         LibraryCounts counts,
         Long serverTime) {
+
+    /** Whether the server advertises the given capability (e.g. {@code "control"}). */
+    public boolean hasCapability(String capability) {
+        return capabilities != null && capabilities.contains(capability);
+    }
 }

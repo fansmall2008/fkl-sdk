@@ -7,16 +7,21 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fkl.sdk.exception.FkApiException;
 import com.fkl.sdk.exception.FkDownloadException;
 import com.fkl.sdk.exception.FkSdkException;
 import com.fkl.sdk.exception.FkTransportException;
 import com.fkl.sdk.model.BinaryResponse;
+import com.fkl.sdk.model.CommandResult;
+import com.fkl.sdk.model.CommandResultResponse;
 import com.fkl.sdk.model.DownloadResult;
 import com.fkl.sdk.model.GameDetail;
 import com.fkl.sdk.model.GameFileEntry;
 import com.fkl.sdk.model.GameFileManifest;
 import com.fkl.sdk.model.GamePage;
+import com.fkl.sdk.model.HeartbeatRequest;
 import com.fkl.sdk.model.HeartbeatResponse;
 import com.fkl.sdk.model.MetaResponse;
 import com.fkl.sdk.model.Platform;
@@ -130,15 +135,39 @@ public final class FkClient {
 
     /** {@code POST /heartbeat} with an empty body. */
     public HeartbeatResponse heartbeat() {
-        return heartbeat(null);
+        return heartbeat((String) null);
     }
 
     /** {@code POST /heartbeat} optionally reporting the agent version. */
     public HeartbeatResponse heartbeat(String agentVersion) {
-        Object body = (agentVersion == null || agentVersion.isBlank())
-                ? null
-                : Map.of("agentVersion", agentVersion);
-        return convert(callForJson("POST", "/heartbeat", null, body, true, true), HeartbeatResponse.class);
+        return heartbeat(HeartbeatRequest.builder().agentVersion(agentVersion).build());
+    }
+
+    /**
+     * {@code POST /heartbeat} reporting the agent version, runnable systems and the running game.
+     * Omitted fields are not sent so FK keeps the previously reported values.
+     */
+    public HeartbeatResponse heartbeat(HeartbeatRequest request) {
+        Objects.requireNonNull(request, "request");
+        ObjectNode body = mapper.createObjectNode();
+        if (request.agentVersion() != null && !request.agentVersion().isBlank()) {
+            body.put("agentVersion", request.agentVersion());
+        }
+        if (request.playableSystems() != null) {
+            ArrayNode systems = body.putArray("playableSystems");
+            for (String systemKey : request.playableSystems()) {
+                systems.add(systemKey);
+            }
+        }
+        if (request.hasRunningGameId()) {
+            if (request.runningGameId() == null) {
+                body.putNull("runningGameId");
+            } else {
+                body.put("runningGameId", request.runningGameId());
+            }
+        }
+        Object payload = body.isEmpty() ? null : body;
+        return convert(callForJson("POST", "/heartbeat", null, payload, true, true), HeartbeatResponse.class);
     }
 
     /** {@code GET /platforms} — platforms that have at least one game. */
@@ -213,6 +242,56 @@ public final class FkClient {
             throw new IllegalArgumentException("mediaType is required");
         }
         return binary("/media/" + gameId + "/" + mediaType, ifNoneMatch);
+    }
+
+    // ------------------------------------------------------------------ control channel (v1 incremental)
+
+    /**
+     * Opens {@code GET /control/stream} (Server-Sent Events) and returns a handle that receives
+     * {@code connected} / {@code command} events from a background daemon thread.
+     * The caller owns the returned stream and must call {@link ControlStream#close()}.
+     * This method never retries; reconnection and backoff are left to the caller.
+     *
+     * @throws FkApiException       when FK answers with an error envelope (e.g. {@code 401 UNAUTHORIZED},
+     *                              {@code 403 SERVICE_DISABLED}, or {@code 404} on a server without the
+     *                              {@code control} capability)
+     * @throws FkTransportException when the connection cannot be established
+     */
+    public ControlStream openControlStream() {
+        requireToken();
+        URI uri = endpoint("/control/stream", null);
+        HttpRequest request = HttpRequest.newBuilder(uri)
+                .header("Accept", "text/event-stream")
+                .header("Authorization", "Bearer " + token)
+                .GET()
+                .build();
+        try {
+            HttpResponse<InputStream> response = httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            int status = response.statusCode();
+            if (status != 200) {
+                throw apiError(status, readAllAndClose(response.body()));
+            }
+            return new ControlStream(response.body(), mapper);
+        } catch (IOException e) {
+            throw new FkTransportException("Failed to open control stream: " + uri, e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new FkTransportException("Control stream open interrupted: " + uri, e);
+        }
+    }
+
+    /**
+     * {@code POST /control/{commandId}/result} — reports the execution status of a control command.
+     * The endpoint is idempotent per command id, so transient failures are retried.
+     */
+    public CommandResultResponse postCommandResult(String commandId, CommandResult result) {
+        Objects.requireNonNull(commandId, "commandId");
+        Objects.requireNonNull(result, "result");
+        if (commandId.isBlank()) {
+            throw new IllegalArgumentException("commandId must not be blank");
+        }
+        JsonNode root = callForJson("POST", "/control/" + commandId + "/result", null, result, true, true);
+        return convert(root, CommandResultResponse.class);
     }
 
     // ------------------------------------------------------------------ resumable download
